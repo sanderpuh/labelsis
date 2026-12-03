@@ -7077,7 +7077,7 @@ document.getElementById("api-host-clear").addEventListener("click", () => {
   panel.className = "panel";
   panel.innerHTML = `
     <h2>Device logs</h2>
-    <p class="muted">Latest 20 connectivity and startup events. Stored in flash and preserved across reboots and power loss; older entries are overwritten as new events arrive. In setup AP mode, open http://192.168.4.1/api/logs directly.</p>
+    <p class="muted">Latest 20 connectivity and startup events, including disconnect reason, SSID, signal strength and BSSID (access-point MAC). Stored in flash and preserved across reboots and power loss; older entries are overwritten as new events arrive. Raw log endpoint: <a id="device-logs-direct-link" href="/api/logs" target="_blank" rel="noopener noreferrer">/api/logs</a>.</p>
     <div class="row">
       <button id="device-logs-refresh" class="secondary" type="button">Refresh logs</button>
       <span id="device-logs-status" class="muted" aria-live="polite"></span>
@@ -7085,9 +7085,23 @@ document.getElementById("api-host-clear").addEventListener("click", () => {
     <pre id="device-logs-output" aria-live="polite">Click Refresh logs to read the saved device events.</pre>
   `;
   const output = panel.querySelector("#device-logs-output");
+  const directLink = panel.querySelector("#device-logs-direct-link");
+  function updateDirectLink() {
+    const endpoint = apiURL("/api/logs");
+    directLink.href = endpoint;
+    try {
+      directLink.textContent = new URL(endpoint, window.location.href).href;
+    } catch (_) {
+      directLink.textContent = endpoint;
+    }
+  }
   output.style.cssText = "margin:.45rem 0 0;padding:.65rem;max-height:24rem;overflow:auto;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--muted);font:.76rem/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;";
   document.getElementById("api-host").closest(".panel")
     .insertAdjacentElement("afterend", panel);
+  updateDirectLink();
+  document.getElementById("api-host-save").addEventListener("click", updateDirectLink);
+  document.getElementById("api-host-clear").addEventListener("click", updateDirectLink);
+  directLink.addEventListener("click", updateDirectLink);
 
   const status = panel.querySelector("#device-logs-status");
   const button = panel.querySelector("#device-logs-refresh");

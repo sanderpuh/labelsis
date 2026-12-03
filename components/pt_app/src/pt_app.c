@@ -48,7 +48,7 @@ static const char *TAG = "pt_app";
  * every event) to limit flash writes. This deliberately records selected
  * state transitions, not every ESP_LOG line. */
 #define DEVICE_LOG_CAPACITY 20
-#define DEVICE_LOG_LINE_MAX 160
+#define DEVICE_LOG_LINE_MAX 192
 #define DEVICE_LOG_NS       "pt_diag"
 #define DEVICE_LOG_NEXT_KEY "next"
 #define DEVICE_LOG_COUNT_KEY "count"
@@ -80,11 +80,82 @@ static const char *device_reset_reason_name(esp_reset_reason_t reason)
     }
 }
 
+/* Human-readable ESP-IDF / IEEE 802.11 disconnect reason codes. In
+ * particular, 201 means the station could not find the target AP during
+ * its scan; 36 means the station is leaving (and can be caused by our own
+ * esp_wifi_disconnect() recovery call). */
+static const char *wifi_disconnect_reason_name(int reason)
+{
+    switch (reason) {
+        case 1:   return "UNSPECIFIED";
+        case 2:   return "AUTH_EXPIRE";
+        case 3:   return "AUTH_LEAVE";
+        case 4:   return "DISASSOC_INACTIVITY";
+        case 5:   return "ASSOC_TOOMANY";
+        case 6:   return "CLASS2_FRAME_NONAUTH";
+        case 7:   return "CLASS3_FRAME_NONASSOC";
+        case 8:   return "ASSOC_LEAVE";
+        case 9:   return "ASSOC_NOT_AUTHED";
+        case 10:  return "BAD_POWER_CAPABILITY";
+        case 11:  return "BAD_SUPPORTED_CHANNEL";
+        case 12:  return "BSS_TRANSITION";
+        case 13:  return "IE_INVALID";
+        case 14:  return "MIC_FAILURE";
+        case 15:  return "4WAY_HANDSHAKE_TIMEOUT";
+        case 16:  return "GROUP_KEY_TIMEOUT";
+        case 17:  return "IE_4WAY_MISMATCH";
+        case 18:  return "GROUP_CIPHER_INVALID";
+        case 19:  return "PAIRWISE_CIPHER_INVALID";
+        case 20:  return "AKMP_INVALID";
+        case 21:  return "RSN_IE_VERSION_UNSUPPORTED";
+        case 22:  return "RSN_IE_CAP_INVALID";
+        case 23:  return "8021X_AUTH_FAILED";
+        case 24:  return "CIPHER_SUITE_REJECTED";
+        case 25:  return "TDLS_PEER_UNREACHABLE";
+        case 26:  return "TDLS_UNSPECIFIED";
+        case 27:  return "SSP_REQUESTED_DISASSOC";
+        case 28:  return "NO_SSP_ROAMING_AGREEMENT";
+        case 29:  return "BAD_CIPHER_OR_AKM";
+        case 30:  return "NOT_AUTHORIZED_HERE";
+        case 31:  return "SERVICE_CHANGE_PRECLUDES_TS";
+        case 32:  return "UNSPECIFIED_QOS";
+        case 33:  return "NOT_ENOUGH_BANDWIDTH";
+        case 34:  return "MISSING_ACKS";
+        case 35:  return "EXCEEDED_TXOP";
+        case 36:  return "STA_LEAVING";
+        case 37:  return "END_BA";
+        case 38:  return "UNKNOWN_BA";
+        case 39:  return "TIMEOUT";
+        case 46:  return "PEER_INITIATED";
+        case 47:  return "AP_INITIATED";
+        case 48:  return "INVALID_FT_ACTION_COUNT";
+        case 49:  return "INVALID_PMKID";
+        case 50:  return "INVALID_MDE";
+        case 51:  return "INVALID_FTE";
+        case 67:  return "TX_LINK_ESTABLISH_FAILED";
+        case 68:  return "ALTERNATIVE_CHANNEL_OCCUPIED";
+        case 200: return "BEACON_TIMEOUT";
+        case 201: return "NO_AP_FOUND";
+        case 202: return "AUTH_FAIL";
+        case 203: return "ASSOC_FAIL";
+        case 204: return "HANDSHAKE_TIMEOUT";
+        case 205: return "CONNECTION_FAIL";
+        case 206: return "AP_TSF_RESET";
+        case 207: return "ROAMING";
+        case 208: return "ASSOC_COMEBACK_TIMEOUT";
+        case 209: return "SA_QUERY_TIMEOUT";
+        case 210: return "NO_AP_COMPATIBLE_SECURITY";
+        case 211: return "NO_AP_AUTHMODE_THRESHOLD";
+        case 212: return "NO_AP_RSSI_THRESHOLD";
+        default:  return "OTHER";
+    }
+}
+
 static void device_log_event(const char *level, const char *format, ...)
 {
     if (!s_device_log_ready || !s_device_log_mutex) return;
 
-    char message[96] = {0};
+    char message[144] = {0};
     va_list args;
     va_start(args, format);
     vsnprintf(message, sizeof(message), format, args);
@@ -565,6 +636,8 @@ static int64_t s_wifi_last_persisted_retry_us;
 static int64_t s_wifi_last_disconnect_log_us;
 static int64_t s_wifi_last_connect_error_log_us;
 static int s_wifi_last_disconnect_reason = -1;
+static int64_t s_wifi_last_disconnect_us;
+static bool s_wifi_disconnect_for_ip_loss;
 
 static void wifi_runtime_reconnect_timer_cb(void *arg)
 {
@@ -672,16 +745,59 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         const int reason = disconnected ? (int)disconnected->reason : -1;
         const bool had_ip = s_wifi_has_ip;
         const int64_t now_us = esp_timer_get_time();
+        const bool requested_for_ip_loss = s_wifi_disconnect_for_ip_loss;
+        s_wifi_disconnect_for_ip_loss = false;
         s_wifi_has_ip = false;
         pt_led_set(PT_LED_STA_CONNECTING);
+
+        /* The event includes the exact target SSID, BSSID and RSSI. Preserve
+         * those values before the driver clears its association state. */
+        char event_ssid[33] = {0};
+        char bssid[18] = "unknown";
+        int event_rssi = 0;
+        if (disconnected) {
+            size_t ssid_len = disconnected->ssid_len;
+            if (ssid_len > sizeof(event_ssid) - 1)
+                ssid_len = sizeof(event_ssid) - 1;
+            if (ssid_len > 0)
+                memcpy(event_ssid, disconnected->ssid, ssid_len);
+            event_ssid[ssid_len] = '\0';
+            event_rssi = disconnected->rssi;
+            snprintf(bssid, sizeof(bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+                     (unsigned)disconnected->bssid[0],
+                     (unsigned)disconnected->bssid[1],
+                     (unsigned)disconnected->bssid[2],
+                     (unsigned)disconnected->bssid[3],
+                     (unsigned)disconnected->bssid[4],
+                     (unsigned)disconnected->bssid[5]);
+        }
+        if (event_ssid[0] == '\0') {
+            wifi_config_t current_config = {0};
+            if (esp_wifi_get_config(WIFI_IF_STA, &current_config) == ESP_OK) {
+                memcpy(event_ssid, current_config.sta.ssid,
+                       sizeof(current_config.sta.ssid));
+                event_ssid[sizeof(event_ssid) - 1] = '\0';
+            }
+        }
+        if (event_ssid[0] == '\0')
+            snprintf(event_ssid, sizeof(event_ssid), "unknown");
+
         if (had_ip || reason != s_wifi_last_disconnect_reason ||
             s_wifi_last_disconnect_log_us == 0 ||
             now_us - s_wifi_last_disconnect_log_us >= 120000000LL) {
-            device_log_event("WARN", "STA disconnected reason=%d had_ip=%d",
-                             reason, had_ip ? 1 : 0);
-            s_wifi_last_disconnect_reason = reason;
+            const char *source = requested_for_ip_loss
+                ? "ip_loss_recovery" : "wifi_event";
+            device_log_event("WARN",
+                "STA down r=%d(%s) ssid=%s rssi=%d bssid=%s ip=%d src=%s",
+                reason, wifi_disconnect_reason_name(reason), event_ssid,
+                event_rssi, bssid, had_ip ? 1 : 0, source);
             s_wifi_last_disconnect_log_us = now_us;
         }
+        s_wifi_last_disconnect_reason = reason;
+        s_wifi_last_disconnect_us = now_us;
+        ESP_LOGW(TAG, "wifi: STA disconnected reason=%d(%s) ssid=%s rssi=%d",
+                 reason, wifi_disconnect_reason_name(reason), event_ssid,
+                 event_rssi);
         if (s_wifi_ever_connected) {
             /* Runtime outages must not consume the startup retry budget or
              * leave the HTTP server permanently disconnected from Wi-Fi. */
@@ -698,8 +814,23 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         const ip_event_got_ip_t *e = data;
         s_wifi_has_ip = true;
         ESP_LOGI(TAG, "got IP: " IPSTR, IP2STR(&e->ip_info.ip));
-        device_log_event("INFO", "STA got IP " IPSTR " ip_change=%d",
-                         IP2STR(&e->ip_info.ip), e->ip_changed ? 1 : 0);
+        wifi_ap_record_t connected_ap = {0};
+        if (esp_wifi_sta_get_ap_info(&connected_ap) == ESP_OK) {
+            device_log_event("INFO",
+                "STA IP " IPSTR " rssi=%d ch=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x change=%d",
+                IP2STR(&e->ip_info.ip), connected_ap.rssi,
+                (unsigned)connected_ap.primary,
+                (unsigned)connected_ap.bssid[0],
+                (unsigned)connected_ap.bssid[1],
+                (unsigned)connected_ap.bssid[2],
+                (unsigned)connected_ap.bssid[3],
+                (unsigned)connected_ap.bssid[4],
+                (unsigned)connected_ap.bssid[5],
+                e->ip_changed ? 1 : 0);
+        } else {
+            device_log_event("INFO", "STA got IP " IPSTR " ip_change=%d",
+                             IP2STR(&e->ip_info.ip), e->ip_changed ? 1 : 0);
+        }
         s_wifi_ever_connected = true;
         s_retry_count = 0;
         s_wifi_reconnect_delay_ms = WIFI_RECONNECT_MIN_MS;
@@ -707,26 +838,56 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         s_wifi_last_disconnect_log_us = 0;
         s_wifi_last_connect_error_log_us = 0;
         s_wifi_last_disconnect_reason = -1;
+        s_wifi_last_disconnect_us = 0;
+        s_wifi_disconnect_for_ip_loss = false;
         if (s_wifi_reconnect_timer_ready && esp_timer_is_active(s_wifi_reconnect_timer))
             esp_timer_stop(s_wifi_reconnect_timer);
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        const int64_t now_us = esp_timer_get_time();
+        const int previous_reason = s_wifi_last_disconnect_reason;
+        const uint32_t disconnect_age_s =
+            s_wifi_last_disconnect_us > 0 && now_us >= s_wifi_last_disconnect_us
+                ? (uint32_t)((now_us - s_wifi_last_disconnect_us) / 1000000LL)
+                : 0;
+        wifi_ap_record_t current_ap = {0};
+        const bool still_associated =
+            esp_wifi_sta_get_ap_info(&current_ap) == ESP_OK;
+
         s_wifi_has_ip = false;
         pt_led_set(PT_LED_STA_CONNECTING);
-        device_log_event("ERROR", "STA lost IPv4 address");
-        ESP_LOGE(TAG, "wifi: station lost IPv4 address; restarting association");
-        /* The station can lose its lease while remaining associated. Force
-         * a clean disconnect so the normal runtime reconnect path runs. */
-        esp_err_t disconnect_err = esp_wifi_disconnect();
-        if (disconnect_err != ESP_OK) {
-            device_log_event("ERROR", "disconnect after IP loss failed: %s (%d)",
-                             esp_err_to_name(disconnect_err), (int)disconnect_err);
-            ESP_LOGW(TAG, "wifi: disconnect after IP loss failed: %s",
-                     esp_err_to_name(disconnect_err));
+        device_log_event("WARN",
+            "STA lost IP after r=%d(%s) age=%lus assoc=%d",
+            previous_reason,
+            previous_reason >= 0
+                ? wifi_disconnect_reason_name(previous_reason) : "unknown",
+            (unsigned long)disconnect_age_s, still_associated ? 1 : 0);
+        ESP_LOGW(TAG,
+            "wifi: station lost IPv4 (last disconnect=%d/%s age=%lus associated=%d)",
+            previous_reason,
+            previous_reason >= 0
+                ? wifi_disconnect_reason_name(previous_reason) : "unknown",
+            (unsigned long)disconnect_age_s, still_associated ? 1 : 0);
+
+        /* LOST_IP can be delivered well after a station has already
+         * disconnected. Calling esp_wifi_disconnect() in that case creates
+         * a second, synthetic reason=36 (STA_LEAVING) and hides the original
+         * reason. Only force a clean disconnect if the driver confirms the
+         * station is still associated. */
+        if (still_associated) {
+            s_wifi_disconnect_for_ip_loss = true;
+            esp_err_t disconnect_err = esp_wifi_disconnect();
+            if (disconnect_err != ESP_OK) {
+                s_wifi_disconnect_for_ip_loss = false;
+                device_log_event("ERROR", "disconnect after IP loss failed: %s (%d)",
+                                 esp_err_to_name(disconnect_err), (int)disconnect_err);
+                ESP_LOGW(TAG, "wifi: disconnect after IP loss failed: %s",
+                         esp_err_to_name(disconnect_err));
+            }
         }
-        /* Do not depend solely on a follow-up STA_DISCONNECTED event: the
-         * delayed IP-loss event can occur while the radio still appears
-         * associated. Keep the reconnect watchdog armed either way. */
+
+        /* Keep the reconnect watchdog armed even when the station was
+         * already disconnected and there is no further disconnect event. */
         wifi_schedule_runtime_reconnect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         ESP_LOGI(TAG, "ap: client joined");
