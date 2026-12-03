@@ -1469,6 +1469,16 @@ static esp_err_t api_info(httpd_req_t *req)
 /* GET /api/logs -- persistent diagnostic events, oldest first. */
 static esp_err_t api_logs(httpd_req_t *req)
 {
+    /* Logs are live diagnostics, never cache them. Set these before any
+     * early return so 503 responses are also explicitly non-cacheable. */
+    cors_headers(req);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control",
+                       "no-store, no-cache, must-revalidate, max-age=0");
+    httpd_resp_set_hdr(req, "Pragma", "no-cache");
+    httpd_resp_set_hdr(req, "Expires", "0");
+    httpd_resp_set_hdr(req, "Connection", "close");
+
     size_t count = 0;
     if (!s_device_log_ready || !s_device_log_mutex) {
         httpd_resp_set_status(req, "503 Service Unavailable");
@@ -1490,11 +1500,6 @@ static esp_err_t api_logs(httpd_req_t *req)
         s_device_log_snapshot[i][DEVICE_LOG_LINE_MAX - 1] = '\0';
     }
     xSemaphoreGive(s_device_log_mutex);
-
-    cors_headers(req);
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_set_hdr(req, "Connection", "close");
 
     char header[80];
     int header_len = snprintf(header, sizeof(header),
