@@ -38,10 +38,11 @@ Status view.
    (progress bar), **verifying image on device + rebooting**
    (spinner), **waiting for device to come back** (countdown +
    spinner), and finally **slot-flip confirmation** (the panel
-   reads `running_slot` from `/api/ota/status` before and after,
-   so a silently-rejected upload is reported instead of looking
-   like success). The SPA reloads automatically once the new
-   image is live.
+   reads `running_slot` from `/api/ota/status` before and after
+   using uncached requests. It waits for the slot result to remain
+   stable before reporting a failure, and includes the target-slot
+   state plus the last recorded OTA stage/error. The SPA reloads
+   automatically once the new image is live.
 
 4. Switch the QL-700 back to normal printer mode so printing resumes.
 
@@ -79,6 +80,10 @@ for full options.
   `esp_ota_mark_app_valid_cancel_rollback()`. If the new image
   crashes or reboots before reaching that point, the bootloader
   rolls back to the previous slot on the next reset.
+- Records OTA start, target-slot selection, upload errors, candidate
+  boot and confirmation in the persistent `/api/logs` ring. If the
+  prior slot returns and the target is `invalid`/`aborted`, the firmware
+  records an explicit rollback event.
 
 ## What can fail
 
@@ -100,6 +105,13 @@ flash / OTA failure mode:
 | `500 ota_begin` | The OTA partition is in a bad state and the firmware's auto-erase-and-retry didn't recover it. Check the `esp_err` field for the underlying cause. Try `POST /api/reboot` (see below) and retry. |
 | `500 ota_write` | Flash write failed mid-upload. Check `esp_err` (e.g. `ESP_ERR_FLASH_OP_TIMEOUT`). The firmware drains the rest of the request body before responding, so the client sees a clean response instead of a connection RST. |
 | `500 ota_end` / `500 set_boot` | Late-stage failure after the bytes are in flash. Rare; check the `esp_err` field. |
+
+The SPA's “slot did not change” result is a post-reboot observation, not
+an OTA error code. It can mean the target image rolled back, the reboot
+was interrupted, or the upload response was lost. Check `/api/ota/status`
+(`next_slot_state`, `last_ota.stage`, `last_ota.error`, `last_ota.esp_err`)
+and the persistent `/api/logs` entries before concluding that image
+validation or flash writing failed.
 
 ## Recovery ladder (Wi-Fi-only deployed devices)
 

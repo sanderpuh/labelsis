@@ -7479,7 +7479,7 @@ async function otaUpload() {
     const tmo = setTimeout(() => ac.abort(), 5000);
     let j;
     try {
-      const r = await fetch(apiURL("/api/ota/status"), { signal: ac.signal });
+      const r = await fetch(apiURL("/api/ota/status"), { signal: ac.signal, cache: "no-store" });
       j = await r.json();
     } finally {
       clearTimeout(tmo);
@@ -7583,43 +7583,81 @@ async function otaWaitForReboot() {
   otaSpinner(true);
   const started = Date.now();
   let elapsed = 0;
+  let unchangedSince = 0;
+  let lastOtaStatus = null;
   while ((elapsed = Date.now() - started) < 60000) {
     try {
       const r = await fetch(apiURL("/api/status"), { cache: "no-store" });
       if (r.ok || r.status === 503) {
-        /* Device is reachable. Confirm the install by checking
-         * whether running_slot flipped -- the only unambiguous
-         * signal that the new image actually booted (vs the device
-         * staying on the old image because the OTA was rejected). */
-        let postSlot = null;
+        /* Read the slot from a fresh, explicitly uncached response. The
+         * old firmware used a single default-cache GET here, which could
+         * return the pre-reboot running_slot and falsely report rejection. */
         try {
-          const sr = await fetch(apiURL("/api/ota/status"));
-          const sj = await sr.json();
-          postSlot = sj && sj.running_slot || null;
-        } catch {}
+          const sr = await fetch(apiURL("/api/ota/status"), { cache: "no-store" });
+          if (sr.ok) lastOtaStatus = await sr.json();
+        } catch { /* keep waiting; the reboot may still be in progress */ }
+
+        const postSlot = lastOtaStatus && lastOtaStatus.running_slot || null;
         const flipped = otaPreSlot && postSlot && postSlot !== otaPreSlot;
-        otaSpinner(false);
-        if (otaPreSlot && postSlot && !flipped) {
-          otaLog(`install was rejected by the firmware -- still running ` +
-                 `from ${postSlot}. check serial logs (image_validate / ` +
-                 `wrong_project / ota_write).`, false);
-          document.getElementById("ota-upload").disabled = false;
-          otaInFlight = false;
+        if (flipped) {
+          otaSpinner(false);
+          otaLog(`device is back on ${postSlot} (slot changed from ${otaPreSlot}) -- reloading…`, true);
+          setTimeout(() => location.reload(), 800);
           return;
         }
-        otaLog(`device is back (slot ${postSlot || "?"}) -- reloading…`, true);
-        setTimeout(() => location.reload(), 800);
-        return;
+
+        if (otaPreSlot && postSlot === otaPreSlot) {
+          if (!unchangedSince) unchangedSince = Date.now();
+          const stableMs = Date.now() - unchangedSince;
+          if (stableMs >= 10000) {
+            otaSpinner(false);
+            const st = lastOtaStatus || {};
+            const last = st.last_ota || {};
+            const target = st.next_slot || "?";
+            const targetState = st.next_slot_state || "unknown";
+            const details = [
+              `target=${target}`,
+              `target_state=${targetState}`,
+              last.stage ? `last_stage=${last.stage}` : "",
+              last.error ? `error=${last.error}` : "",
+              last.esp_err ? `esp_err=${last.esp_err}` : "",
+              st.reset_reason !== undefined ? `reset_reason=${st.reset_reason}` : "",
+              st.app && st.app.version ? `running_version=${st.app.version}` : ""
+            ].filter(Boolean).join("; ");
+            let diagnosis;
+            if (targetState === "invalid" || targetState === "aborted") {
+              diagnosis = `bootloader marked ${target} ${targetState}; the candidate image appears to have rolled back`;
+            } else if (last.error) {
+              diagnosis = `the firmware recorded OTA failure ${last.error}${last.esp_err ? ` (${last.esp_err})` : ""}`;
+            } else {
+              diagnosis = "the device is still answering from the previous slot; this alone does not identify whether the candidate failed to boot or the upload/reboot was interrupted";
+            }
+            otaLog(`OTA did not switch slots: still running from ${postSlot}; ${diagnosis}. ${details}`, false);
+            document.getElementById("ota-upload").disabled = false;
+            otaInFlight = false;
+            return;
+          }
+          otaLog(`device is responding on previous slot ${postSlot}; checking fresh OTA state… (${Math.round(stableMs/1000)} s)`);
+        } else {
+          /* Device is reachable but its OTA status endpoint has not
+           * provided a slot yet. Keep polling rather than guessing. */
+          otaLog("device is reachable; waiting for fresh OTA slot status…");
+        }
       }
     } catch { /* still rebooting */ }
-    /* Update the wait countdown so the user knows we're working
-     * (even with the spinner there, an explicit time helps them
-     * judge whether to power-cycle). */
-    otaLog(`waiting for device to come back… (${Math.round(elapsed/1000)} s)`);
     await new Promise(res => setTimeout(res, 1500));
   }
   otaSpinner(false);
-  otaLog("device did not come back within 60 s - check serial / power-cycle", false);
+  const st = lastOtaStatus || {};
+  const last = st.last_ota || {};
+  const detail = [
+    st.next_slot ? `target=${st.next_slot}` : "",
+    st.next_slot_state ? `target_state=${st.next_slot_state}` : "",
+    last.stage ? `last_stage=${last.stage}` : "",
+    last.error ? `error=${last.error}` : "",
+    last.esp_err ? `esp_err=${last.esp_err}` : ""
+  ].filter(Boolean).join("; ");
+  otaLog(`device did not complete OTA confirmation within 60 s - check Wi-Fi, /api/logs and serial output${detail ? ` (${detail})` : ""}`, false);
   document.getElementById("ota-upload").disabled = false;
   otaInFlight = false;
 }

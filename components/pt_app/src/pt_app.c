@@ -1744,10 +1744,29 @@ static bool ota_gate_open(void)
     return ota_button_gate_active() || ota_editor_lite_gate();
 }
 
+static const char *ota_img_state_name(esp_ota_img_states_t state)
+{
+    switch (state) {
+        case ESP_OTA_IMG_NEW:            return "new";
+        case ESP_OTA_IMG_PENDING_VERIFY: return "pending_verify";
+        case ESP_OTA_IMG_VALID:          return "valid";
+        case ESP_OTA_IMG_INVALID:        return "invalid";
+        case ESP_OTA_IMG_ABORTED:        return "aborted";
+        case ESP_OTA_IMG_UNDEFINED:      return "undefined";
+        default:                         return "unknown";
+    }
+}
+
 static esp_err_t api_ota_status(httpd_req_t *req)
 {
     cors_headers(req);
     httpd_resp_set_type(req, "application/json");
+    /* Slot state is part of the install handshake. Never let a browser
+     * reuse a pre-reboot /api/ota/status response when confirming a slot
+     * switch -- a cached running_slot can look exactly like a rejected OTA. */
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    httpd_resp_set_hdr(req, "Pragma", "no-cache");
+    httpd_resp_set_hdr(req, "Expires", "0");
     const esp_app_desc_t  *app  = esp_app_get_description();
     const esp_partition_t *run  = esp_ota_get_running_partition();
     const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
@@ -1767,28 +1786,26 @@ static esp_err_t api_ota_status(httpd_req_t *req)
      * to accept the next OTA. Without it, a wedged slot looks
      * identical to a fresh one until the upload actually fails. */
     ota_diag_init();
+    const char *running_state = "unknown";
+    const char *running_state_error = run ? "" : "no_partition";
     const char *next_state = "unknown";
     const char *next_state_error = next ? "" : "no_partition";
-    esp_ota_img_states_t st_next;
-    if (next) {
-        esp_err_t state_err = esp_ota_get_state_partition(next, &st_next);
-        if (state_err == ESP_OK) {
-            switch (st_next) {
-                case ESP_OTA_IMG_NEW:            next_state = "new";            break;
-                case ESP_OTA_IMG_PENDING_VERIFY: next_state = "pending_verify"; break;
-                case ESP_OTA_IMG_VALID:          next_state = "valid";          break;
-                case ESP_OTA_IMG_INVALID:        next_state = "invalid";        break;
-                case ESP_OTA_IMG_ABORTED:        next_state = "aborted";        break;
-                case ESP_OTA_IMG_UNDEFINED:      next_state = "undefined";      break;
-            }
-        } else {
-            next_state_error = esp_err_to_name(state_err);
-        }
+    esp_ota_img_states_t state;
+    if (run) {
+        esp_err_t state_err = esp_ota_get_state_partition(run, &state);
+        if (state_err == ESP_OK) running_state = ota_img_state_name(state);
+        else running_state_error = esp_err_to_name(state_err);
     }
-    char body[768];
+    if (next) {
+        esp_err_t state_err = esp_ota_get_state_partition(next, &state);
+        if (state_err == ESP_OK) next_state = ota_img_state_name(state);
+        else next_state_error = esp_err_to_name(state_err);
+    }
+    char body[896];
     int n = snprintf(body, sizeof body,
         "{\"available\":%s,\"reason\":\"%s\","
-        "\"running_slot\":\"%s\",\"next_slot\":\"%s\","
+        "\"running_slot\":\"%s\",\"running_slot_state\":\"%s\","
+        "\"running_slot_state_error\":\"%s\",\"next_slot\":\"%s\","
         "\"next_slot_state\":\"%s\",\"next_slot_state_error\":\"%s\","
         "\"last_ota\":{\"stage\":\"%s\",\"error\":\"%s\","
         "\"esp_err\":\"%s\",\"received\":%d,\"total\":%d,"
@@ -1797,6 +1814,8 @@ static esp_err_t api_ota_status(httpd_req_t *req)
         open ? "true" : "false",
         reason,
         run  ? run->label  : "?",
+        running_state,
+        running_state_error,
         next ? next->label : "?",
         next_state,
         next_state_error,
@@ -1845,6 +1864,12 @@ static esp_err_t ota_fail(httpd_req_t *req, esp_ota_handle_t h,
     ota_diag_fail(reason, esp_err);
     if (h) esp_ota_abort(h);
     if (drain_bytes > 0) drain_request_body(req, drain_bytes);
+    /* This is intentionally a small number of persistent NVS writes per
+     * OTA attempt (one only on failure), not a per-chunk progress log. */
+    device_log_event("ERROR", "OTA failed reason=%s esp=%s bytes=%d/%d",
+                     reason ? reason : "unknown",
+                     esp_err == ESP_OK ? "none" : esp_err_to_name(esp_err),
+                     s_ota_diag.received, s_ota_diag.total);
     cors_headers(req);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Connection", "close");
@@ -1923,8 +1948,11 @@ static esp_err_t api_ota_upload_inner(httpd_req_t *req)
         return ota_fail(req, 0, "413 Payload Too Large", "too_large",
                         ESP_OK, total);
     }
-    ESP_LOGI(TAG, "ota: starting upload to slot %s (%d bytes incoming)",
-             next->label, total);
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    ESP_LOGI(TAG, "ota: starting upload from %s to slot %s (%d bytes incoming)",
+             running ? running->label : "?", next->label, total);
+    device_log_event("INFO", "OTA start run=%s target=%s bytes=%d",
+                     running ? running->label : "?", next->label, total);
 
     ota_diag_mark("beginning", 0, total);
     esp_ota_handle_t ota = 0;
@@ -2081,6 +2109,8 @@ static esp_err_t api_ota_upload_inner(httpd_req_t *req)
     ota_diag_mark("boot_selected", written, total);
     ESP_LOGI(TAG, "ota: %d bytes accepted, version=\"%s\", booting from %s",
              written, new_desc.version, next->label);
+    device_log_event("INFO", "OTA target=%s version=%s bytes=%d",
+                     next->label, new_desc.version, written);
 
     /* Send the response BEFORE rebooting so the SPA gets confirmation
      * (and can show its countdown) instead of a connection-reset.
@@ -2210,20 +2240,57 @@ static esp_err_t api_reboot(httpd_req_t *req)
  * rolls back to the previous slot on the next reset. */
 static void ota_confirm_running_image(void)
 {
+    ota_diag_init();
     const esp_partition_t *run = esp_ota_get_running_partition();
     if (!run) return;
     esp_ota_img_states_t st;
-    if (esp_ota_get_state_partition(run, &st) != ESP_OK) return;
+    esp_err_t state_err = esp_ota_get_state_partition(run, &st);
+    if (state_err != ESP_OK) {
+        ESP_LOGW(TAG, "ota: cannot read running slot state: %s",
+                 esp_err_to_name(state_err));
+        return;
+    }
     if (st == ESP_OTA_IMG_PENDING_VERIFY) {
+        device_log_event("INFO", "OTA candidate boot slot=%s reset=%s",
+                         run->label, device_reset_reason_name(esp_reset_reason()));
         esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
         if (err == ESP_OK) {
-            ota_diag_mark("boot_confirmed", 0, 0);
+            ota_diag_mark("boot_confirmed", s_ota_diag.received,
+                          s_ota_diag.total);
+            device_log_event("INFO", "OTA confirmed slot=%s", run->label);
             ESP_LOGI(TAG, "ota: confirmed running image (slot %s) -- rollback cancelled",
                      run->label);
         } else {
             ota_diag_fail("boot_confirm_failed", err);
+            device_log_event("ERROR", "OTA confirm failed slot=%s esp=%s",
+                             run->label, esp_err_to_name(err));
             ESP_LOGE(TAG, "ota: failed to confirm running image: %s",
                      esp_err_to_name(err));
+        }
+        return;
+    }
+
+    /* If the last boot selected an OTA target but this boot is back on
+     * the prior slot, record the bootloader's invalid/aborted target as
+     * a rollback. NVS survives the reset and makes this visible at
+     * /api/logs even when the candidate never reached the HTTP server. */
+    const bool ota_was_rebooting =
+        strcmp(s_ota_diag.stage, "boot_selected") == 0 ||
+        strcmp(s_ota_diag.stage, "response_sent") == 0 ||
+        strcmp(s_ota_diag.stage, "rebooting") == 0;
+    const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
+    if (ota_was_rebooting && target) {
+        esp_ota_img_states_t target_state;
+        if (esp_ota_get_state_partition(target, &target_state) == ESP_OK &&
+            (target_state == ESP_OTA_IMG_INVALID ||
+             target_state == ESP_OTA_IMG_ABORTED)) {
+            const char *state_name = ota_img_state_name(target_state);
+            device_log_event("ERROR",
+                "OTA rollback target=%s state=%s running=%s reset=%s",
+                target->label, state_name, run->label,
+                device_reset_reason_name(esp_reset_reason()));
+            ota_diag_mark("rollback_detected", s_ota_diag.received,
+                          s_ota_diag.total);
         }
     }
 }
